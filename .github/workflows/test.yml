@@ -1,0 +1,35 @@
+name: tests
+
+# Offline only: the tests drive the client against a pseudo-terminal simulator.
+# No serial device, no network, no secret.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Syntax
+        run: python3 -m py_compile p30ctl.py p30sim.py p30chassis/*.py
+      - name: Tests
+        run: make test
+
+  macos-system-python:
+    # macOS system Python (3.9), the oldest supported version.
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Python version
+        run: /usr/bin/python3 --version
+      - name: Tests
+        run: make test PYTHON=/usr/bin/python3

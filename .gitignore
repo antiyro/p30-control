@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+*.jsonl
+allowed-channels.json
+protected-channels.json
+.DS_Store

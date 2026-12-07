@@ -1,0 +1,87 @@
+{
+  "schema": "p30-protected-channels/v1",
+  "numbering": "index0",
+  "_comment": "Fail-closed example: every channel is protected. Copy it outside the repo and remove only the bench channel you mean to act on, once the channel-to-board map is known. Index 0 is the box's screen label 01.",
+  "protected": [
+    {
+      "channel": 0,
+      "reason": "unmapped"
+    },
+    {
+      "channel": 1,
+      "reason": "unmapped"
+    },
+    {
+      "channel": 2,
+      "reason": "unmapped"
+    },
+    {
+      "channel": 3,
+      "reason": "unmapped"
+    },
+    {
+      "channel": 4,
+      "reason": "unmapped"
+    },
+    {
+      "channel": 5,
+      "reason": "unmapped"
+    },
+    {
+      "channel": 6,
+      "reason": "unmapped"
+    },
+    {
+      "channel": 7,
+      "reason": "unmapped"
+    },
+    {
+      "channel": 8,
+      "reason": "unmapped"
+    },
+    {
+      "channel": 9,
+      "reason": "unmapped"
+    },
+    {
+      "channel": 10,
+      "reason": "unmapped"
+    },
+    {
+      "channel": 11,
+      "reason": "unmapped"
+    },
+    {
+      "channel": 12,
+      "reason": "unmapped"
+    },
+    {
+      "channel": 13,
+      "reason": "unmapped"
+    },
+    {
+      "channel": 14,
+      "reason": "unmapped"
+    },
+    {
+      "channel": 15,
+      "reason": "unmapped"
+    },
+    {
+      "channel": 16,
+      "reason": "unmapped"
+    },
+    {
+      "channel": 17,
+      "reason": "unmapped"
+    },
+    {
+      "channel": 18,
+      "reason": "unmapped"
+    },
+    {
+      "channel": 19,
+      "reason": "unmapped"
+    }
+  ]
+}

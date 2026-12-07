@@ -23,7 +23,7 @@ sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
-from p30chassis import cli, port as port_mod  # noqa: E402
+from p30chassis import cli, codec, port as port_mod  # noqa: E402
 import p30sim  # noqa: E402
 
 P30CTL = os.path.join(HERE, "p30ctl.py")
@@ -56,6 +56,9 @@ class Base(unittest.TestCase):
             dev = args[args.index("--device") + 1]
             ok = dev in self.allowed_devices or dev.startswith(self.tmp.name + os.sep)
             assert ok, "test tried to use a device outside the simulator: %s" % dev
+        if "--host" in args:
+            host = args[args.index("--host") + 1]
+            assert host.startswith("127.0.0.1:"), "test tried to reach a real host: %s" % host
 
     def run_cli(self, args, timeout=30):
         self._guard(args)
@@ -80,6 +83,8 @@ class Base(unittest.TestCase):
                              "--listen-after", "0.3", *extra)
         if mode == "channel-power-cycle" and "--off-seconds" not in extra:
             args += ["--off-seconds", "1"]
+        if mode == "channel-mode" and "--mode" not in extra:
+            args += ["--mode", "usb"]
         return args
 
     @staticmethod
@@ -282,20 +287,39 @@ class ChannelTest(Base):
         self.assertEqual(code, 0, err)
         self.assertEqual([(s, d) for _, s, d in requests],
                          [(0x02, b""), (0x07, b""), (0x10, b"\x04"), (0x03, b"")])
-        outcome = self.of(events, "channel_outcome")[0]
+        outcome = self.of(events, "command_outcome")[0]
         self.assertEqual((outcome["outcome"], outcome["decoded"]["result"]), ("done", "rebooted"))
         states = [e["decoded"]["channels"][4]["state_name"] for e in self.of(events, "rx")
                   if e["decoded"]["type"] == "DeviceData"]
         self.assertIn("shutting_down", states)
 
-    def test_channel_mode_and_standalone_off_are_gone(self):
+    def test_channel_mode(self):
+        with p30sim.BoxSim(interval=0.1) as sim:
+            code, events, err = self.run_cli(self.channel_args(sim, "channel-mode", 4, "--mode", "otg"))
+            requests = list(sim.requests)
+            mode = sim.channels[4]["mode"]
+        self.assertEqual(code, 0, err)
+        self.assertEqual([(s, d) for _, s, d in requests],
+                         [(0x02, b""), (0x07, b""), (0x0E, b"\x04\x02"), (0x03, b"")])
+        self.assertEqual(mode, 2)
+        self.assertEqual(self.of(events, "command_outcome")[0]["outcome"], "done")
+
+    def test_channel_mode_results(self):
         with p30sim.BoxSim() as sim:
-            args = self.channel_args(sim, "channel-reboot", 4)
-            args[0] = "channel-mode"
-            code, _, err = self.run_cli(args + ["--mode", "off"])
-            self.assertEqual(code, 2)
-            self.assertIn("invalid choice", err)
-            self.assertEqual(sim.bytes_received(), b"")
+            code, events, _ = self.run_cli(self.channel_args(sim, "channel-mode", 4, "--mode", "usb"))
+        self.assertEqual((code, self.of(events, "command_outcome")[0]["outcome"]), (0, "already_in_mode"))
+        with p30sim.BoxSim() as sim:  # odd channels are empty in the simulator
+            code, events, _ = self.run_cli(self.channel_args(sim, "channel-mode", 3, "--mode", "otg"))
+        self.assertEqual(code, cli.EXIT_DEVICE_FAILURE)
+        self.assertEqual(self.of(events, "command_outcome")[0]["decoded"]["result"], "no_board")
+
+    def test_policy_files_and_confirm_are_optional(self):
+        with p30sim.BoxSim() as sim:
+            code, _, err = self.run_cli(self.sim_args(sim, "channel-reboot", "--channel", "4",
+                                                      "--listen-after", "0.1"))
+            subs = sim.subs_received()
+        self.assertEqual(code, 0, err)
+        self.assertEqual(subs, [0x02, 0x07, 0x10, 0x03])
 
     def test_refusals_before_open(self):
         empty_allowed = self.policy("allowed", [])
@@ -330,12 +354,10 @@ class ChannelTest(Base):
     def test_argument_refusals(self):
         with p30sim.BoxSim() as sim:
             args = self.channel_args(sim, "channel-reboot", 4)
-            i = args.index("--confirm-channel")
+            i = args.index("--channel")
             code, _, err = self.run_cli(args[:i] + args[i + 2:])
             self.assertEqual(code, 2)
-            self.assertIn("--confirm-channel", err)
-            i = args.index("--allowed-channels")
-            self.assertEqual(self.run_cli(args[:i] + args[i + 2:])[0], 2)
+            self.assertIn("--channel", err)
             for bad in (["--channel", "6"], ["--chan", "4"]):
                 self.assertEqual(self.run_cli(args + bad)[0], 2, bad)
             pc = self.channel_args(sim, "channel-power-cycle", 4)
@@ -371,7 +393,7 @@ class ChannelTest(Base):
             subs = sim.subs_received()
         self.assertEqual(code, cli.EXIT_UNKNOWN)
         self.assertEqual(subs, [0x02, 0x07, 0x10, 0x03])
-        self.assertEqual(self.of(events, "channel_outcome")[0]["outcome"], "unknown_outcome")
+        self.assertEqual(self.of(events, "command_outcome")[0]["outcome"], "unknown_outcome")
 
     def test_late_reply_is_logged_as_late(self):
         with p30sim.BoxSim(reply_delay={0x10: 1.4}) as sim:
@@ -386,11 +408,11 @@ class ChannelTest(Base):
         with p30sim.BoxSim(result_overrides={0x10: 101}) as sim:
             code, events, _ = self.run_cli(self.channel_args(sim, "channel-reboot", 4))
         self.assertEqual(code, cli.EXIT_DEVICE_FAILURE)
-        self.assertEqual(self.of(events, "channel_outcome")[0]["decoded"]["result"], "physical_button_held")
+        self.assertEqual(self.of(events, "command_outcome")[0]["decoded"]["result"], "physical_button_held")
         with p30sim.BoxSim(rc_overrides={0x10: 8}) as sim:
             code, events, _ = self.run_cli(self.channel_args(sim, "channel-reboot", 4))
         self.assertEqual(code, cli.EXIT_DEVICE_FAILURE)
-        self.assertEqual(self.of(events, "channel_outcome")[0]["outcome"], "device_rejected")
+        self.assertEqual(self.of(events, "command_outcome")[0]["outcome"], "device_rejected")
 
     def test_hard_stop_sends_nothing_more(self):
         cases = [
@@ -446,7 +468,7 @@ class ChannelTest(Base):
             out, _ = proc.communicate(timeout=30)
             subs = sim.subs_received()
         events = self.events(out)
-        self.assertEqual(self.of(events, "channel_outcome")[0]["outcome"], "done")
+        self.assertEqual(self.of(events, "command_outcome")[0]["outcome"], "done")
         self.assertEqual(proc.returncode, cli.EXIT_INTERRUPTED)
         self.assertEqual(subs, [0x02, 0x07, 0x10, 0x03])
 
@@ -459,7 +481,7 @@ class ChannelTest(Base):
         self.assertEqual(proc.returncode, 0, proc.stderr.read())
         self.assertEqual(subs, [0x02, 0x07, 0x10, 0x03])
         events = self.evidence_events()
-        self.assertEqual(self.of(events, "channel_outcome")[0]["outcome"], "done")
+        self.assertEqual(self.of(events, "command_outcome")[0]["outcome"], "done")
         self.assertEqual(events[-1]["event"], "result")
 
 
@@ -490,7 +512,7 @@ class SignalBeforeChangeTest(Base):
             self.assertEqual(subs, [0x02, 0x07, 0x03], mode)
             self.assertNotIn(sub_, subs)
             self.assertEqual(self.of(events, "not_sent")[0]["signal"], "SIGINT")
-            self.assertEqual(self.of(events, "channel_outcome"), [])
+            self.assertEqual(self.of(events, "command_outcome"), [])
             self.assertEqual(self.of(events, "usb_restore_suppressed"), [])
 
 
@@ -512,7 +534,7 @@ class PowerCycleTest(Base):
         self.assertEqual(modes, [(4, OFF), (4, USB)])
         self.assertGreaterEqual(times[1] - times[0], 1.4)
         self.assertEqual(final_mode, USB)
-        steps = [(e["step"], e["outcome"]) for e in self.of(events, "channel_outcome")]
+        steps = [(e["step"], e["outcome"]) for e in self.of(events, "command_outcome")]
         self.assertEqual(steps, [("off", "done"), ("usb_restore", "done")])
         self.assertIsNone(self.of(events, "result")[-1]["restore_owed"])
 
@@ -559,7 +581,7 @@ class PowerCycleTest(Base):
         self.assertEqual(code, cli.EXIT_UNKNOWN)
         self.assertEqual(modes, [(4, OFF), (4, USB)])  # off never retried, USB once
         self.assertEqual(subs[-1], 0x03)
-        steps = [(e["step"], e["outcome"]) for e in self.of(events, "channel_outcome")]
+        steps = [(e["step"], e["outcome"]) for e in self.of(events, "command_outcome")]
         # The simulator dropped the off request entirely, so USB was still set.
         self.assertEqual(steps, [("off", "unknown_outcome"), ("usb_restore", "already_in_mode")])
 
@@ -578,7 +600,7 @@ class PowerCycleTest(Base):
             modes = self.mode_requests(sim)
         self.assertEqual(code, cli.EXIT_UNKNOWN)
         self.assertEqual(modes, [(4, OFF), (4, USB)])
-        steps = [(e["step"], e["outcome"]) for e in self.of(events, "channel_outcome")]
+        steps = [(e["step"], e["outcome"]) for e in self.of(events, "command_outcome")]
         self.assertEqual(steps, [("off", "done"), ("usb_restore", "unknown_outcome")])
 
     def test_signal_during_off_wait_restores_usb_at_once(self):
@@ -596,7 +618,7 @@ class PowerCycleTest(Base):
         self.assertLess(times[1] - times[0], 5)
         self.assertEqual(subs[-1], 0x03)
         self.assertEqual(proc.returncode, cli.EXIT_INTERRUPTED)
-        steps = [(e["step"], e["outcome"]) for e in self.of(self.events(out), "channel_outcome")]
+        steps = [(e["step"], e["outcome"]) for e in self.of(self.events(out), "command_outcome")]
         self.assertEqual(steps, [("off", "done"), ("usb_restore", "done")])
 
     def test_io_error_after_off_still_attempts_usb(self):
@@ -619,7 +641,7 @@ class PowerCycleTest(Base):
         events = self.events(out.getvalue())
         self.assertEqual(code, cli.EXIT_UNKNOWN)
         self.assertEqual(modes, [(4, OFF), (4, USB)])
-        steps = [(e["step"], e["outcome"]) for e in self.of(events, "channel_outcome")]
+        steps = [(e["step"], e["outcome"]) for e in self.of(events, "command_outcome")]
         self.assertEqual(steps, [("off", "unknown_outcome"), ("usb_restore", "unknown_outcome")])
         self.assertEqual(events[-1]["event"], "result")
 
@@ -646,7 +668,7 @@ class IoErrorTest(Base):
         self.assertEqual(code, cli.EXIT_UNKNOWN)
         self.assertEqual(subs.count(0x10), 1)
         self.assertEqual(self.of(events, "port_error")[0]["error"], "OSError: [Errno 5] Input/output error")
-        self.assertEqual(self.of(events, "channel_outcome")[0]["outcome"], "unknown_outcome")
+        self.assertEqual(self.of(events, "command_outcome")[0]["outcome"], "unknown_outcome")
         self.assertEqual(len(self.of(events, "port_closed")), 1)
         self.assertEqual(self.of(events, "result")[-1]["exit_code"], cli.EXIT_UNKNOWN)
 
@@ -661,7 +683,7 @@ class IoErrorTest(Base):
         events = self.events(out.getvalue())
         self.assertEqual(code, cli.EXIT_IO)
         self.assertNotIn(0x10, subs)
-        self.assertEqual(self.of(events, "channel_outcome"), [])
+        self.assertEqual(self.of(events, "command_outcome"), [])
 
     def test_tiocexcl_failure_is_fatal_and_sends_nothing(self):
         real_step = port_mod.SerialPort._ioctl_step
@@ -732,6 +754,98 @@ class PlainFileGuardTest(Base):
                          "callin_device_refused_use_cu")
 
 
+class BoxCommandTest(Base):
+    def run_box(self, mode, *extra, **sim_kwargs):
+        with p30sim.BoxSim(interval=0.1, **sim_kwargs) as sim:
+            code, events, err = self.run_cli(self.sim_args(sim, mode, "--listen-after", "0.1", *extra))
+            requests = [(s, d) for _, s, d in sim.requests]
+            state = {"fan": sim.fan, "boot_mode": sim.boot_mode,
+                     "modes": [ch["mode"] for ch in sim.channels]}
+        return code, events, err, requests, state
+
+    def test_happy_paths(self):
+        cases = [
+            (["all-mode", "--mode", "otg"], (0x0F, b"\x02" + bytes(20))),
+            (["all-reboot"], (0x11, bytes(20))),
+            (["boot-mode", "--mode", "otg"], (0x09, b"\x02")),
+            (["fan", "--speed", "3"], (0x0B, b"\x03")),
+            (["send", "--sub", "0x0B", "--data", "01"], (0x0B, b"\x01")),
+            (["send", "--sub", "setallchreboot", "--data", "00" * 20], (0x11, bytes(20))),
+        ]
+        for argv, request in cases:
+            code, events, err, requests, state = self.run_box(*argv)
+            self.assertEqual(code, 0, (argv, err))
+            self.assertEqual(requests, [(0x02, b""), (0x07, b""), request, (0x03, b"")], argv)
+            self.assertEqual(self.of(events, "command_outcome")[0]["outcome"], "done", argv)
+            if argv[0] == "all-mode":
+                self.assertEqual(state["modes"], [2 if i % 2 == 0 else 0 for i in range(20)])
+            if argv[0] == "fan":
+                self.assertEqual(state["fan"], 3)
+            if argv[0] == "boot-mode":
+                self.assertEqual(state["boot_mode"], 2)
+        self.assertTrue(any(e["decoded"].get("type") == "DeviceData"
+                            and e["decoded"]["channels"][0]["state_name"] == "shutting_down"
+                            for e in self.of(self.run_box("all-reboot")[1], "rx")))
+
+    def test_send_unknown_layout(self):
+        # The simulator does not know SetDCDC: it answers "bad sub".
+        code, events, _, requests, _ = self.run_box("send", "--sub", "SetDCDC", "--data", "01 02")
+        self.assertEqual(code, cli.EXIT_DEVICE_FAILURE)
+        self.assertEqual(requests[2], (0x0A, b"\x01\x02"))
+        outcome = self.of(events, "command_outcome")[0]
+        self.assertEqual((outcome["name"], outcome["outcome"]), ("SetDCDC", "device_rejected"))
+
+    def test_send_hard_stop(self):
+        code, events, _, requests, _ = self.run_box("send", "--sub", "RunBoot",
+                                                    rc_overrides={0x00: 4})
+        self.assertEqual(code, cli.EXIT_REFUSED_AFTER_OPEN)
+        self.assertEqual([s for s, _ in requests], [0x02, 0x07, 0x00])  # no ExitUART after it
+        self.assertEqual(self.of(events, "exit_uart_suppressed")[0]["reason"], "hard_stop")
+
+    def test_argument_refusals(self):
+        with p30sim.BoxSim() as sim:
+            for argv in (["send", "--sub", "nope"], ["send", "--sub", "256"],
+                         ["send", "--sub", "0x0A", "--data", "zz"], ["fan", "--speed", "4"],
+                         ["all-mode", "--mode", "boot"], ["boot-mode", "--mode", "off"], ["fan"]):
+                code, _, _ = self.run_cli(self.sim_args(sim, *argv))
+                self.assertEqual(code, 2, argv)
+            self.assertEqual(sim.bytes_received(), b"")
+
+
+class TcpTest(Base):
+    def tcp_args(self, sim, mode, *extra):
+        return [mode, "--host", sim.host, "--evidence", self.evidence] + FAST + list(extra)
+
+    def test_read_over_tcp(self):
+        with p30sim.BoxSim(interval=0.1, tcp=True) as sim:
+            code, events, err = self.run_cli(self.tcp_args(sim, "read", "--seconds", "0.5"))
+            subs = sim.subs_received()
+        self.assertEqual(code, 0, err)
+        self.assertEqual(subs, [0x04, 0x07])  # IntoNET, ReadSys, no ExitUART
+        self.assertEqual(self.of(events, "port_opened")[0]["transport"], "tcp")
+        self.assertTrue(any(e["decoded"]["type"] == "DeviceData" for e in self.of(events, "rx")))
+
+    def test_reboot_over_tcp(self):
+        with p30sim.BoxSim(interval=0.1, tcp=True) as sim:
+            code, events, err = self.run_cli(self.tcp_args(sim, "channel-reboot", "--channel", "4",
+                                                           "--listen-after", "0.1"))
+            subs = sim.subs_received()
+        self.assertEqual(code, 0, err)
+        self.assertEqual(subs, [0x04, 0x07, 0x10])
+
+    def test_connection_refused_is_io_error(self):
+        with p30sim.BoxSim(tcp=True) as sim:
+            host = sim.host
+        code, events, _ = self.run_cli(["read", "--host", host, "--evidence", self.evidence] + FAST)
+        self.assertEqual(code, cli.EXIT_IO)
+
+    def test_device_and_host_refused(self):
+        dev = os.path.join(self.tmp.name, "dev")
+        code, events, _ = self.run_cli(["read", "--device", dev, "--host", "127.0.0.1:1",
+                                        "--evidence", self.evidence])
+        self.assertEqual((code, self.of(events, "refused")[0]["reason"]), (2, "device_and_host"))
+
+
 class DryRunTest(Base):
     def test_dry_run_opens_nothing(self):
         missing = os.path.join(self.tmp.name, "no-such-device")
@@ -749,6 +863,12 @@ class DryRunTest(Base):
                           "dcac000101036a34"])
         self.assertFalse(os.path.exists(missing))
         self.assertFalse(os.path.exists(evidence))
+
+    def test_dry_run_over_tcp(self):
+        code, events, err = self.run_cli(["fan", "--dry-run", "--host", "127.0.0.1:1", "--speed", "1"])
+        self.assertEqual(code, 0, err)
+        self.assertEqual([e["hex"] for e in self.of(events, "dry_run_tx")],
+                         [codec.into_net().frame.hex(), "dcac00010107ee74", "dcac0002010b01831e"])
 
     @staticmethod
     def crc_hex(head_hex):

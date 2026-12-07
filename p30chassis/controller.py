@@ -245,7 +245,6 @@ class Controller:
                     "event": "tx",
                     "name": cmd.name,
                     "sub": cmd.sub,
-                    "tier": cmd.tier,
                     "mutating": cmd.mutating,
                     "channel": cmd.channel,
                     "hex": frame.hex(),

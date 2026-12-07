@@ -1,4 +1,4 @@
-"""Serial port access with the standard library only (no pyserial).
+"""Serial port and TCP access with the standard library only (no pyserial).
 
 The port is opened only by ``SerialPort.open`` and only on the path the
 operator passed with ``--device``; nothing here enumerates or probes devices.
@@ -32,6 +32,7 @@ import errno
 import fcntl
 import os
 import select
+import socket
 import stat
 import struct
 import termios
@@ -175,7 +176,7 @@ class SerialPort:
 
     # -- I/O ------------------------------------------------------------------
     def send_command(self, cmd: codec.Command, timeout: float = 1.0) -> bytes:
-        """Write one allow-listed command. There is no raw write method."""
+        """Write one encoded command."""
         frame = codec.check_transmittable(cmd)
         if self.fd is None:
             raise PortError(errno.EBADF, "port is not open")
@@ -218,4 +219,71 @@ class SerialPort:
         except (OSError, AttributeError):
             pass
         os.close(fd)
+        self._log({"event": "port_closed", "path": self.path})
+
+
+TCP_PORT = 3202
+
+
+class TcpPort:
+    """The box over the network: the client connects to the box, port 3202.
+
+    Same interface as ``SerialPort``. The session is opened with IntoNET.
+    """
+
+    def __init__(self, host: str, port: int, log: Callable[[Dict[str, object]], None],
+                 connect_timeout: float = 5.0) -> None:
+        self.host = host
+        self.port = port
+        self.path = "%s:%d" % (host, port)
+        self._log = log
+        self._timeout = connect_timeout
+        self.sock: Optional[socket.socket] = None
+
+    def open(self) -> None:
+        self.sock = socket.create_connection((self.host, self.port), timeout=self._timeout)
+        self.sock.setblocking(False)
+        self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        self._log({"event": "port_opened", "path": self.path, "transport": "tcp"})
+
+    def send_command(self, cmd: codec.Command, timeout: float = 1.0) -> bytes:
+        frame = codec.check_transmittable(cmd)
+        if self.sock is None:
+            raise PortError(errno.EBADF, "socket is not open")
+        view = memoryview(frame)
+        deadline = time.monotonic() + timeout
+        while view:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise PortError(errno.ETIMEDOUT, "write timed out after %d of %d bytes"
+                                % (len(frame) - len(view), len(frame)))
+            _, writable, _ = select.select([], [self.sock], [], remaining)
+            if not writable:
+                continue
+            try:
+                n = self.sock.send(view)
+            except BlockingIOError:
+                continue
+            view = view[n:]
+        return frame
+
+    def read(self, timeout: float) -> bytes:
+        if self.sock is None:
+            raise PortError(errno.EBADF, "socket is not open")
+        readable, _, _ = select.select([self.sock], [], [], max(0.0, timeout))
+        if not readable:
+            return b""
+        try:
+            data = self.sock.recv(4096)
+        except BlockingIOError:
+            return b""
+        if not data:
+            raise PortError(errno.ECONNRESET, "connection closed by the box")
+        return data
+
+    def close(self) -> None:
+        if self.sock is None:
+            return
+        sock, self.sock = self.sock, None
+        sock.close()
         self._log({"event": "port_closed", "path": self.path})

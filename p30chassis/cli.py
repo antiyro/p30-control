@@ -13,7 +13,7 @@ from . import codec
 from .controller import Controller, Evidence, HardStop, NotSent, StopFlag
 from .paths import PathRefused, check_plain_file
 from .policy import PolicyError, load_channel_list
-from .port import SerialPort
+from .port import TCP_PORT, SerialPort, TcpPort
 
 EXIT_OK = 0
 EXIT_INTERNAL = 1  # internal error, recorded as internal_error
@@ -28,7 +28,8 @@ EXIT_REFUSED_AFTER_OPEN = 6  # precheck refusal, or hard stop (bootloader/firmwa
 EXIT_RESTORE_OWED = 7
 EXIT_INTERRUPTED = 130
 
-CHANNEL_MODES = ("channel-reboot", "channel-power-cycle")
+CHANNEL_MODES = ("channel-reboot", "channel-power-cycle", "channel-mode")
+BOX_MODES = ("all-mode", "all-reboot", "boot-mode", "fan", "send")
 HANDLED_SIGNALS = tuple(
     getattr(signal, name) for name in ("SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT") if hasattr(signal, name)
 )
@@ -76,10 +77,49 @@ def _off_seconds(text: str) -> float:
     return value
 
 
+def _host(text: str) -> Tuple[str, int]:
+    host, sep, port = text.rpartition(":")
+    if not sep:
+        return text, TCP_PORT
+    try:
+        number = int(port, 10)
+    except ValueError:
+        raise argparse.ArgumentTypeError("--host must be HOST or HOST:PORT")
+    if not host or not 0 < number < 65536:
+        raise argparse.ArgumentTypeError("--host must be HOST or HOST:PORT")
+    return host, number
+
+
+def _sub(text: str) -> int:
+    name = codec.SUB_BY_NAME.get(text.lower())
+    if name is not None:
+        return name
+    try:
+        value = int(text, 0)
+    except ValueError:
+        raise argparse.ArgumentTypeError("--sub must be a number (0x0A, 10) or a name (%s)"
+                                         % ", ".join(spec.name for spec in codec.SPECS.values()))
+    if not 0 <= value <= 0xFF:
+        raise argparse.ArgumentTypeError("--sub must be 0..255")
+    return value
+
+
+def _hex(text: str) -> bytes:
+    cleaned = "".join(text.replace(":", " ").replace("-", " ").split())
+    if cleaned.lower().startswith("0x"):
+        cleaned = cleaned[2:]
+    try:
+        return bytes.fromhex(cleaned)
+    except ValueError:
+        raise argparse.ArgumentTypeError("--data must be hex bytes, e.g. 01 or '00 0a ff'")
+
+
 def build_parser() -> argparse.ArgumentParser:
     common = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
     common.add_argument("--device", action=_Once, metavar="PATH",
-                        help="serial device path, /dev/cu.* (required, no default, never discovered)")
+                        help="serial device path, /dev/cu.* on mac, /dev/ttyUSB0 on linux")
+    common.add_argument("--host", action=_Once, type=_host, metavar="HOST[:PORT]",
+                        help="talk to the box over tcp instead (port %d by default)" % TCP_PORT)
     common.add_argument("--evidence", action=_Once, metavar="PATH",
                         help="JSON-lines evidence file (appended; required unless --dry-run)")
     common.add_argument("--dry-run", action="store_true",
@@ -90,7 +130,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     parser = argparse.ArgumentParser(
         prog="p30ctl",
-        description="P30 chassis controller client (read tier and one-channel tier only).",
+        description="p30 chassis controller client. use it at your own risk.",
         allow_abbrev=False,
     )
     sub = parser.add_subparsers(dest="mode", metavar="MODE")
@@ -101,40 +141,85 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--seconds", action=_Once, type=_seconds, default=10.0, metavar="S")
 
     p = sub.add_parser("read", parents=[common], allow_abbrev=False,
-                       help="RunUART, ReadSys, listen for DeviceData, ExitUART")
+                       help="open a session, ReadSys, listen for DeviceData, close")
     p.add_argument("--seconds", action=_Once, type=_seconds, default=5.0, metavar="S")
 
+    modes = sorted(codec.MODES)
     for name, helptext in (
-        ("channel-reboot", "SetOneCHReboot on exactly one channel"),
-        ("channel-power-cycle", "SetOneCHMode off, wait, then SetOneCHMode USB, on exactly one channel"),
+        ("channel-reboot", "SetOneCHReboot on one channel"),
+        ("channel-power-cycle", "SetOneCHMode off, wait, then SetOneCHMode usb, on one channel"),
+        ("channel-mode", "SetOneCHMode: set one channel to off, usb or otg"),
+        ("all-mode", "SetAllCHMode: set every channel to off, usb or otg"),
+        ("all-reboot", "SetAllCHReboot: reboot every channel"),
+        ("boot-mode", "SetCHMode: mode the channels start in at power on"),
+        ("fan", "SetFANMode: fan speed"),
+        ("send", "send any sub-command with any data"),
     ):
         p = sub.add_parser(name, parents=[common], allow_abbrev=False, help=helptext)
-        p.add_argument("--channel", action=_Once, type=_channel, required=True, metavar="N",
-                       help="channel index 0..19 (screen 01 = index 0)")
-        p.add_argument("--confirm-channel", action=_Once, type=_channel, required=True, metavar="N",
-                       help="must repeat the same index as --channel")
-        p.add_argument("--allowed-channels", action=_Once, required=True, metavar="PATH",
-                       help="JSON data file: only the channels listed there may be touched")
-        p.add_argument("--protected-channels", action=_Once, required=True, metavar="PATH",
-                       help="JSON data file: channels that must never be touched")
-        p.add_argument("--listen-after", action=_Once, type=_seconds, default=3.0, metavar="S",
-                       help="read DeviceData for S seconds after the last reply")
-        if name == "channel-power-cycle":
+        if name in CHANNEL_MODES:
+            p.add_argument("--channel", action=_Once, type=_channel, required=True, metavar="N",
+                           help="channel index 0..19 (screen 01 = index 0)")
+            p.add_argument("--confirm-channel", action=_Once, type=_channel, metavar="N",
+                           help="optional: must repeat the same index as --channel")
+            p.add_argument("--allowed-channels", action=_Once, metavar="PATH",
+                           help="optional JSON file: only the channels listed there may be touched")
+            p.add_argument("--protected-channels", action=_Once, metavar="PATH",
+                           help="optional JSON file: channels that must never be touched")
+        if name in ("channel-mode", "all-mode"):
+            p.add_argument("--mode", dest="mode_name", action=_Once, choices=modes, required=True)
+        elif name == "boot-mode":
+            p.add_argument("--mode", dest="mode_name", action=_Once,
+                           choices=sorted(codec.BOOT_MODES), required=True)
+        elif name == "fan":
+            p.add_argument("--speed", action=_Once, type=int, choices=codec.FAN_SPEEDS, required=True)
+        elif name == "send":
+            p.add_argument("--sub", action=_Once, type=_sub, required=True, metavar="SUB",
+                           help="sub-command: 0x0A, 10 or a name like SetDCDC")
+            p.add_argument("--data", action=_Once, type=_hex, default=b"", metavar="HEX",
+                           help="data bytes after the sub-command, in hex")
+        elif name == "channel-power-cycle":
             p.add_argument("--off-seconds", action=_Once, type=_off_seconds, required=True,
                            metavar="S", help="time the channel stays off, 1..30 s")
+        p.add_argument("--listen-after", action=_Once, type=_seconds, default=3.0, metavar="S",
+                       help="read DeviceData for S seconds after the last reply")
     return parser
+
+
+def _command(args) -> codec.Command:
+    """The one command a mode sends (power-cycle: its off step)."""
+    if args.mode == "channel-reboot":
+        return codec.set_one_ch_reboot(args.channel)
+    if args.mode == "channel-power-cycle":
+        return codec.set_one_ch_mode(args.channel, "off")
+    if args.mode == "channel-mode":
+        return codec.set_one_ch_mode(args.channel, args.mode_name)
+    if args.mode == "all-mode":
+        return codec.set_all_ch_mode(args.mode_name)
+    if args.mode == "all-reboot":
+        return codec.set_all_ch_reboot()
+    if args.mode == "boot-mode":
+        return codec.set_boot_mode(args.mode_name)
+    if args.mode == "fan":
+        return codec.set_fan(args.speed)
+    if args.mode == "send":
+        return codec.raw(args.sub, args.data)
+    raise ValueError(args.mode)
+
+
+def _open_command(args) -> codec.Command:
+    return codec.into_net() if args.host else codec.run_uart()
 
 
 def _plan(args) -> List[codec.Command]:
     if args.mode == "listen":
         return []
-    plan = [codec.run_uart(), codec.read_sys()]
-    if args.mode == "channel-reboot":
-        plan.append(codec.set_one_ch_reboot(args.channel))
-    elif args.mode == "channel-power-cycle":
-        plan.append(codec.set_one_ch_mode(args.channel, "off"))
+    plan = [_open_command(args), codec.read_sys()]
+    if args.mode != "read":
+        plan.append(_command(args))
+    if args.mode == "channel-power-cycle":
         plan.append(codec.set_one_ch_mode(args.channel, "usb"))
-    plan.append(codec.exit_uart())
+    if not args.host:
+        plan.append(codec.exit_uart())
     return plan
 
 
@@ -157,40 +242,46 @@ def _check_device_path(device: str) -> Optional[str]:
 
 def _validate(args, log) -> Optional[int]:
     """Every refusal that does not need the box happens here, before any open."""
+    if args.device and args.host:
+        return _refuse(log, "device_and_host")
     if not args.dry_run:
-        if not args.device:
+        if not args.device and not args.host:
             return _refuse(log, "device_required")
-        reason = _check_device_path(args.device)
-        if reason:
-            return _refuse(log, reason)
+        if args.device:
+            reason = _check_device_path(args.device)
+            if reason:
+                return _refuse(log, reason)
         if not args.evidence:
             return _refuse(log, "evidence_required")
     if args.mode in CHANNEL_MODES:
-        if args.confirm_channel != args.channel:
+        if args.confirm_channel is not None and args.confirm_channel != args.channel:
             return _refuse(log, "confirm_channel_mismatch",
                            channel=args.channel, confirm_channel=args.confirm_channel)
-        try:
-            allowed = load_channel_list(args.allowed_channels, "allowed")
-        except PolicyError as exc:
-            return _refuse(log, "allowed_channels_invalid", detail=str(exc))
-        try:
-            protected = load_channel_list(args.protected_channels, "protected")
-        except PolicyError as exc:
-            return _refuse(log, "protected_channels_invalid", detail=str(exc))
-        if args.channel not in allowed:
-            return _refuse(log, "channel_not_allowed", channel=args.channel)
-        if args.channel in protected:
-            return _refuse(log, "channel_protected", channel=args.channel,
-                           note=protected[args.channel])
+        if args.allowed_channels is not None:
+            try:
+                allowed = load_channel_list(args.allowed_channels, "allowed")
+            except PolicyError as exc:
+                return _refuse(log, "allowed_channels_invalid", detail=str(exc))
+            if args.channel not in allowed:
+                return _refuse(log, "channel_not_allowed", channel=args.channel)
+        if args.protected_channels is not None:
+            try:
+                protected = load_channel_list(args.protected_channels, "protected")
+            except PolicyError as exc:
+                return _refuse(log, "protected_channels_invalid", detail=str(exc))
+            if args.channel in protected:
+                return _refuse(log, "channel_protected", channel=args.channel,
+                               note=protected[args.channel])
     return None
 
 
-def _session_open(ctl: Controller, args, channel_tier: bool) -> Optional[int]:
-    reply = ctl.transact(codec.run_uart(), args.reply_timeout)
+def _session_open(ctl: Controller, args) -> Optional[int]:
+    reply = ctl.transact(_open_command(args), args.reply_timeout)
     if reply is None:
         return EXIT_UNKNOWN
     rc = codec.decode(reply).get("response_code")
-    accepted = (0,) if channel_tier else (0, 6)
+    # 6 / 7: "switched to uart / net", what the box may answer to RunUART / IntoNET.
+    accepted = (0, 7) if args.host else (0, 6)
     if rc not in accepted:
         ctl.log({"event": "session_not_opened", "response_code": rc})
         return EXIT_DEVICE_FAILURE
@@ -213,6 +304,8 @@ def _outcome(cmd: codec.Command, reply) -> Tuple[str, int]:
     decoded = codec.decode(reply)
     if decoded.get("response_code") != 0:
         return "device_rejected", EXIT_DEVICE_FAILURE
+    if cmd.sub not in (0x0E, 0x10):
+        return "done", EXIT_OK  # no result byte is documented for the others
     result = decoded.get("result_code")
     if result is None:
         return "unknown_outcome", EXIT_UNKNOWN
@@ -226,7 +319,7 @@ def _outcome(cmd: codec.Command, reply) -> Tuple[str, int]:
 def _log_outcome(ctl: Controller, cmd: codec.Command, reply, step: str) -> Tuple[int, str]:
     outcome, code = _outcome(cmd, reply)
     ctl.log({
-        "event": "channel_outcome",
+        "event": "command_outcome",
         "step": step,
         "name": cmd.name,
         "channel": cmd.channel,
@@ -270,11 +363,11 @@ def _worst(codes: List[int]) -> int:
     return EXIT_OK
 
 
-def _run_reboot(ctl: Controller, args) -> int:
-    cmd = codec.set_one_ch_reboot(args.channel)
+def _run_single(ctl: Controller, args) -> int:
+    cmd = _command(args)
     # Mutating: cancelled by a signal before the write, waits through signals after.
-    reply = ctl.transact(cmd, args.reply_timeout, abort_if_signalled=True)
-    code, _ = _log_outcome(ctl, cmd, reply, "reboot")
+    reply = ctl.transact(cmd, args.reply_timeout, abort_if_signalled=cmd.mutating)
+    code, _ = _log_outcome(ctl, cmd, reply, args.mode)
     if not ctl.stop.signal:
         ctl.pump(time.monotonic() + args.listen_after)
     return code
@@ -324,8 +417,7 @@ def _run_power_cycle(ctl: Controller, args) -> int:
 
 
 def _run_session(ctl: Controller, args) -> int:
-    channel_tier = args.mode in CHANNEL_MODES
-    failure = _session_open(ctl, args, channel_tier)
+    failure = _session_open(ctl, args)
     if failure is not None:
         return failure
     sysinfo, failure = _read_sys(ctl, args)
@@ -335,14 +427,15 @@ def _run_session(ctl: Controller, args) -> int:
         if not ctl.stop.signal:
             ctl.pump(time.monotonic() + args.seconds)
         return EXIT_OK
-    refused = _precheck(ctl, args, sysinfo)
-    if refused is not None:
-        return refused
+    if args.mode in ("channel-reboot", "channel-power-cycle"):
+        refused = _precheck(ctl, args, sysinfo)
+        if refused is not None:
+            return refused
     if ctl.stop.signal:
         return EXIT_INTERRUPTED
-    if args.mode == "channel-reboot":
-        return _run_reboot(ctl, args)
-    return _run_power_cycle(ctl, args)
+    if args.mode == "channel-power-cycle":
+        return _run_power_cycle(ctl, args)
+    return _run_single(ctl, args)
 
 
 def _session_error(ctl: Controller, exc: Exception) -> int:
@@ -352,7 +445,7 @@ def _session_error(ctl: Controller, exc: Exception) -> int:
              "error": "%s: %s" % (type(exc).__name__, exc)})
     pending = ctl.mutating_unanswered
     if pending is not None:
-        ctl.log({"event": "channel_outcome", "step": "error", "name": pending.name,
+        ctl.log({"event": "command_outcome", "step": "error", "name": pending.name,
                  "channel": pending.channel, "outcome": "unknown_outcome", "decoded": None})
         return EXIT_UNKNOWN
     return EXIT_IO if io_error else EXIT_INTERNAL
@@ -413,6 +506,7 @@ def main(argv: Optional[List[str]] = None, stdout=None, stderr=None) -> int:
 
 def _main(args, log, stderr) -> int:
     log({"event": "start", "mode": args.mode, "dry_run": args.dry_run, "device": args.device,
+         "host": None if not args.host else "%s:%d" % args.host,
          "channel": getattr(args, "channel", None), "off_seconds": getattr(args, "off_seconds", None)})
     refused = _validate(args, log)
     if refused is not None:
@@ -431,7 +525,7 @@ def _main(args, log, stderr) -> int:
         previous[signum] = signal.signal(signum, lambda n, _f: stop.set(signal.Signals(n).name))
     if hasattr(signal, "SIGPIPE"):
         previous[signal.SIGPIPE] = signal.signal(signal.SIGPIPE, signal.SIG_IGN)
-    port = SerialPort(args.device, log)
+    port = TcpPort(args.host[0], args.host[1], log) if args.host else SerialPort(args.device, log)
     ctl = Controller(port, log, stop, watchdog_s=args.watchdog)
     try:
         try:

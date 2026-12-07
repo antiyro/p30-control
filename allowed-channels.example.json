@@ -1,6 +1,6 @@
 {
   "schema": "p30-allowed-channels/v1",
   "numbering": "index0",
-  "_comment": "Fail-closed example: nothing is allowed. Copy it outside the repo and list only the one bench channel being mapped. Index 0 is the box's screen label 01.",
+  "_comment": "Optional. Example that allows nothing: list the channels you want to be able to touch. Index 0 is the box's screen label 01.",
   "allowed": []
 }

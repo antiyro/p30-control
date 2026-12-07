@@ -1,12 +1,11 @@
 """Channel policy data files. No channel number lives in code.
 
-Two files, both mandatory for a channel command:
+Two optional files for the channel commands:
 
-* allowed channels (``p30-allowed-channels/v1``): **only** a channel listed
-  here may be touched. An empty list allows nothing. During the first live
-  phases this holds the one bench channel being mapped.
-* protected channels (``p30-protected-channels/v1``): a channel listed here is
-  always refused, even if it is also allowed.
+* allowed channels (``p30-allowed-channels/v1``): when given, **only** a
+  channel listed here may be touched. An empty list allows nothing.
+* protected channels (``p30-protected-channels/v1``): when given, a channel
+  listed here is always refused, even if it is also allowed.
 
 Format::
 

@@ -5,11 +5,13 @@ client under test opens the pty's slave path. It deliberately shares no code
 with the package (own CRC, own frame builder, own request parser), so the
 codec is cross-checked instead of tested against itself.
 
-Behaviour follows docs/protocol.md: RunUART/ExitUART session,
-ReadSys reply, DeviceData about every ``interval`` seconds during a session,
-SetOneCHReboot/SetOneCHMode with result codes, a presence map, a little- or
-big-endian length on its frames, and fault injection (garbage, bad CRC, no
-reply or a late reply for chosen subs, fully silent, firmware-mode frame).
+Behaviour follows docs/protocol.md: RunUART/ExitUART session (or IntoNET
+over tcp with ``tcp=True``), ReadSys reply, DeviceData about every
+``interval`` seconds during a session, SetOneCHReboot/SetOneCHMode with
+result codes, SetAllCHMode/SetAllCHReboot/SetCHMode/SetFANMode, a presence
+map, a little- or big-endian length on its frames, and fault injection
+(garbage, bad CRC, no reply or a late reply for chosen subs, fully silent,
+firmware-mode frame).
 """
 
 from __future__ import annotations
@@ -17,6 +19,7 @@ from __future__ import annotations
 import os
 import pty
 import select
+import socket
 import struct
 import termios
 import threading
@@ -58,7 +61,8 @@ def default_channels() -> List[Dict[str, int]]:
     return [{"present": i % 2 == 0, "mode": 1 if i % 2 == 0 else 0} for i in range(20)]
 
 
-def read_sys_body(channels, name: bytes = b"P30-SIM", rc: int = 0) -> bytes:
+def read_sys_body(channels, name: bytes = b"P30-SIM", rc: int = 0, fan: int = 2,
+                  boot_mode: int = 1) -> bytes:
     if rc != 0:
         return bytes([0x07, rc])
     body = bytes([0x07, 0x00])
@@ -66,8 +70,8 @@ def read_sys_body(channels, name: bytes = b"P30-SIM", rc: int = 0) -> bytes:
     body += struct.pack("<f", 1.1)
     body += bytes([0x02, 0x00, 0x00, 0xAA, 0xBB, 0xCC])
     body += bytes([192, 0, 2, 50]) + bytes([255, 255, 255, 0]) + bytes([192, 0, 2, 1])
-    body += bytes([1] * 20)  # boot modes
-    body += bytes([2])  # fan speed
+    body += bytes([boot_mode] * 20)  # boot modes
+    body += bytes([fan])  # fan speed
     body += bytes(ch.get("raw", ((0x1 if ch["present"] else 0x0) << 4) | ch["mode"]) for ch in channels)
     body += bytes([0x5A])  # unknown [69]
     body += bytes([len(name)]) + name
@@ -108,6 +112,7 @@ class BoxSim:
         no_reply_count: Optional[Dict[int, int]] = None,
         name: bytes = b"P30-SIM",
         reply_delay: Optional[Dict[int, float]] = None,
+        tcp: bool = False,
     ) -> None:
         self.endian = endian
         self.interval = interval
@@ -128,6 +133,8 @@ class BoxSim:
         self.name = name
         self.reply_delay = dict(reply_delay or {})
         self.session = False
+        self.fan = 2
+        self.boot_mode = 1
         self.transient: Dict[int, List[int]] = {}
         self.rx = bytearray()  # every byte the host sent
         self.requests: List[Tuple[int, int, bytes]] = []  # (parent, sub, data)
@@ -136,14 +143,27 @@ class BoxSim:
         self._buf = bytearray()
         self._lock = threading.Lock()
         self._stop = threading.Event()
-        self.master, self.slave = pty.openpty()
-        # Raw before anything is written: no echo of our own output back to
-        # the master, no CR/LF translation of 0x0A/0x0D bytes. ``cooked``
-        # keeps the default termios (ECHO on), as a fresh tty would have.
-        if not cooked:
-            tty.setraw(self.slave)
-        os.set_blocking(self.master, False)
-        self.path = os.ttyname(self.slave)
+        self.tcp = tcp
+        self._listener: Optional[socket.socket] = None
+        self._conn: Optional[socket.socket] = None
+        if tcp:
+            # A local listener; the client connects to ``host``.
+            self._listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            self._listener.bind(("127.0.0.1", 0))
+            self._listener.listen(1)
+            self.host = "127.0.0.1:%d" % self._listener.getsockname()[1]
+            self.master = self.slave = None
+            self.path = None
+        else:
+            self.master, self.slave = pty.openpty()
+            # Raw before anything is written: no echo of our own output back
+            # to the master, no CR/LF translation of 0x0A/0x0D bytes.
+            # ``cooked`` keeps the default termios (ECHO on), as a fresh tty
+            # would have.
+            if not cooked:
+                tty.setraw(self.slave)
+            os.set_blocking(self.master, False)
+            self.path = os.ttyname(self.slave)
         self._thread = threading.Thread(target=self._run, daemon=True)
 
     # -- lifecycle ------------------------------------------------------------
@@ -154,6 +174,11 @@ class BoxSim:
     def __exit__(self, *exc) -> None:
         self._stop.set()
         self._thread.join(timeout=5)
+        if self.tcp:
+            if self._conn is not None:
+                self._conn.close()
+            self._listener.close()
+            return
         os.close(self.master)
         os.close(self.slave)
 
@@ -167,6 +192,8 @@ class BoxSim:
 
     # -- I/O --------------------------------------------------------------------
     def _write(self, data: bytes) -> None:
+        if self.master is None:
+            return  # tcp, nobody connected yet
         view = memoryview(data)
         deadline = time.monotonic() + 1.0
         while view and time.monotonic() < deadline:
@@ -194,6 +221,13 @@ class BoxSim:
     def _run(self) -> None:
         next_stream = time.monotonic() + self.interval
         while not self._stop.is_set():
+            if self.tcp and self._conn is None:
+                ready, _, _ = select.select([self._listener], [], [], 0.02)
+                if ready:
+                    self._conn, _ = self._listener.accept()
+                    self._conn.setblocking(False)
+                    self.master = self._conn.fileno()
+                continue
             readable, _, _ = select.select([self.master], [], [], 0.02)
             if readable:
                 try:
@@ -208,7 +242,8 @@ class BoxSim:
             now = time.monotonic()
             if now >= next_stream:
                 next_stream = now + self.interval
-                held = self.stream_after_raw and bool(termios.tcgetattr(self.slave)[3] & termios.ECHO)
+                held = (self.stream_after_raw and not self.tcp
+                        and bool(termios.tcgetattr(self.slave)[3] & termios.ECHO))
                 if not self.silent and not held and (self.session or self.stream_without_session):
                     self._send(0x00, device_data_body(self.channels, self.transient))
                     if self.stream_firmware_frame:
@@ -257,8 +292,31 @@ class BoxSim:
         elif sub == 0x03:
             self.session = False
             self._reply(bytes([0x03, rc]))
+        elif sub == 0x04:
+            self.session = rc == 0
+            self._reply(bytes([0x04, rc]))
         elif sub == 0x07:
-            self._reply(read_sys_body(self.channels, self.name, rc))
+            self._reply(read_sys_body(self.channels, self.name, rc, self.fan, self.boot_mode))
+        elif sub == 0x09:
+            if rc == 0:
+                self.boot_mode = data[0]
+            self._reply(bytes([0x09, rc]))
+        elif sub == 0x0B:
+            if rc == 0:
+                self.fan = data[0]
+            self._reply(bytes([0x0B, rc]))
+        elif sub == 0x0F:
+            if rc == 0:
+                for ch in self.channels:
+                    if ch["present"]:
+                        ch["mode"] = data[0]
+            self._reply(bytes([0x0F, rc]))
+        elif sub == 0x11:
+            if rc == 0:
+                for i, ch in enumerate(self.channels):
+                    if ch["present"] and ch["mode"]:
+                        self.transient[i] = [2, 2, 3, 3]
+            self._reply(bytes([0x11, rc]))
         elif sub == 0x10:
             ch = data[0]
             result = self.result_overrides.get(sub, 0)
@@ -278,6 +336,6 @@ class BoxSim:
                 self.channels[ch]["mode"] = mode
             self._reply(bytes([0x0E, rc, result]) if rc == 0 else bytes([0x0E, rc]))
         else:
-            self._reply(bytes([sub, 2]))  # invalid sub-command
+            self._reply(bytes([sub, self.rc_overrides.get(sub, 2)]))  # default: invalid sub-command
         if self.firmware_mode_after_sub == sub:
             self._send(0x00, bytes([0x05, 0x01]))  # firmware-update-mode message

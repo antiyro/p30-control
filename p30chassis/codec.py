@@ -1,8 +1,7 @@
 """Frame codec for the P30 chassis controller.
 
-Source of truth: docs/protocol.md, written from a static analysis of the
-vendor's Windows control program. Nothing here comes from running that
-program.
+See docs/protocol.md. Worked out from the Windows control program; the box
+you have may run a different firmware.
 
 Frame: ``DC AC | len(2) | parent(1) | sub(1) | data... | crc16(2)``
 
@@ -11,12 +10,10 @@ Frame: ``DC AC | len(2) | parent(1) | sub(1) | data... | crc16(2)``
   accept both on receive, reporting which one matched.
 * CRC-16/CCITT-FALSE over ``DC AC`` .. end of body, sent low byte first.
 
-Safety by construction: this module has **no generic frame builder**. The only
-frames it can encode are the five commands in ``_ENCODABLE`` (parent 0x01):
-RunUART, ExitUART, ReadSys (tier "read") and SetOneCHReboot, SetOneCHMode
-(tier "channel"). Every other sub-command is refused, and
-``check_transmittable`` re-verifies a frame at write time, so a forged
-``Command`` object cannot reach the wire either.
+Every request goes out with parent 0x01. Commands whose data layout is known
+have a factory that checks it; ``raw`` builds any sub-command with any data.
+``check_transmittable`` re-checks a frame's structure (length, parent, CRC)
+right before it is written.
 """
 
 from __future__ import annotations
@@ -76,8 +73,8 @@ SUB_DEVICE_DATA = 0x08
 SUB_MODE_SWITCH = 0x09
 
 
-class ForbiddenCommand(ValueError):
-    """Raised for any command this package refuses to encode or transmit."""
+class InvalidCommand(ValueError):
+    """Raised for a command that cannot be encoded or transmitted as given."""
 
 
 def crc16_ccitt_false(data: bytes) -> int:
@@ -94,64 +91,106 @@ def crc16_ccitt_false(data: bytes) -> int:
 
 
 # --------------------------------------------------------------------------
-# Encoding: a closed table. Nothing outside it can be encoded.
+# Encoding.
 # --------------------------------------------------------------------------
 
 
 @dataclass(frozen=True)
 class _Spec:
     name: str
-    tier: str  # "read" or "channel"
-    data_len: int
+    data_len: Optional[int]  # None: layout unknown, any data
     mutating: bool
+    channel_arg: bool = False  # data[0] is a channel index
 
 
-_ENCODABLE: Dict[int, _Spec] = {
-    0x02: _Spec("RunUART", "read", 0, False),
-    0x03: _Spec("ExitUART", "read", 0, False),
-    0x07: _Spec("ReadSys", "read", 0, False),
-    0x0E: _Spec("SetOneCHMode", "channel", 2, True),
-    0x10: _Spec("SetOneCHReboot", "channel", 1, True),
+# Every sub-command the Windows program knows. Layouts marked None are not
+# known: they can only be sent with ``raw``.
+SPECS: Dict[int, _Spec] = {
+    0x00: _Spec("RunBoot", None, True),
+    0x01: _Spec("FirmwareUpdate", None, True),
+    0x02: _Spec("RunUART", 0, False),
+    0x03: _Spec("ExitUART", 0, False),
+    0x04: _Spec("IntoNET", 0, False),
+    0x06: _Spec("Reboot", None, True),
+    0x07: _Spec("ReadSys", 0, False),
+    0x08: _Spec("GetCHMode", None, False),
+    0x09: _Spec("SetCHMode", 1, True),
+    0x0A: _Spec("SetDCDC", None, True),
+    0x0B: _Spec("SetFANMode", 1, True),
+    0x0C: _Spec("GetNetMsg", None, False),
+    0x0D: _Spec("SetNetMsg", None, True),
+    0x0E: _Spec("SetOneCHMode", 2, True, True),
+    0x0F: _Spec("SetAllCHMode", 1 + NUM_CHANNELS, True),
+    0x10: _Spec("SetOneCHReboot", 1, True, True),
+    0x11: _Spec("SetAllCHReboot", NUM_CHANNELS, True),
+    0x12: _Spec("SetDevName", None, True),
+    0x64: _Spec("SetOpenVbus", None, True),
 }
+SUB_BY_NAME = {spec.name.lower(): sub for sub, spec in SPECS.items()}
+
+FAN_SPEEDS = (1, 2, 3)
+BOOT_MODES = {"usb": 1, "otg": 2}
 
 
 @dataclass(frozen=True)
 class Command:
-    """An encoded, allow-listed command. Build it with the factory functions."""
+    """An encoded request. Build it with the factory functions or ``raw``."""
 
     name: str
     sub: int
-    tier: str
     mutating: bool
     data: bytes
     frame: bytes
     channel: Optional[int] = None
 
 
+def _spec(sub: int) -> _Spec:
+    return SPECS.get(sub) or _Spec("Sub0x%02X" % sub, None, True)
+
+
 def _check_data(sub: int, data: bytes) -> _Spec:
-    spec = _ENCODABLE.get(sub)
-    if spec is None:
-        raise ForbiddenCommand("sub-command 0x%02X is not encodable by this package" % sub)
+    spec = SPECS.get(sub)
+    if spec is None or spec.data_len is None:
+        raise InvalidCommand("0x%02X has no known layout, use raw()" % sub)
     if len(data) != spec.data_len:
-        raise ForbiddenCommand(
+        raise InvalidCommand(
             "%s takes exactly %d data byte(s), got %d" % (spec.name, spec.data_len, len(data))
         )
-    if spec.tier == "channel":
-        if not 0 <= data[0] < NUM_CHANNELS:
-            raise ForbiddenCommand("channel index %d is outside 0..%d" % (data[0], NUM_CHANNELS - 1))
-        if sub == 0x0E and data[1] not in MODE_NAMES:
-            raise ForbiddenCommand("mode %d is not one of %s" % (data[1], sorted(MODE_NAMES)))
+    if spec.channel_arg and not 0 <= data[0] < NUM_CHANNELS:
+        raise InvalidCommand("channel index %d is outside 0..%d" % (data[0], NUM_CHANNELS - 1))
+    if sub in (0x0E, 0x0F):
+        mode = data[1] if sub == 0x0E else data[0]
+        if mode not in MODE_NAMES:
+            raise InvalidCommand("mode %d is not one of %s" % (mode, sorted(MODE_NAMES)))
+    if sub == 0x09 and data[0] not in BOOT_MODES.values():
+        raise InvalidCommand("boot mode %d is not one of %s" % (data[0], sorted(BOOT_MODES.values())))
+    if sub == 0x0B and data[0] not in FAN_SPEEDS:
+        raise InvalidCommand("fan speed %d is not one of %s" % (data[0], list(FAN_SPEEDS)))
     return spec
 
 
-def _encode(sub: int, data: bytes = b"") -> Command:
+def _build(sub: int, data: bytes) -> Command:
+    if isinstance(sub, bool) or not isinstance(sub, int) or not 0 <= sub <= 0xFF:
+        raise InvalidCommand("sub-command must be a byte, got %r" % (sub,))
     data = bytes(data)
-    spec = _check_data(sub, data)
+    if len(data) + 1 > MAX_BODY:
+        raise InvalidCommand("data is too long: %d bytes" % len(data))
+    spec = _spec(sub)
     body = bytes([sub]) + data
     head = SOF + struct.pack(">H", len(body)) + bytes([PARENT_SYSTEM]) + body
     frame = head + struct.pack("<H", crc16_ccitt_false(head))
-    channel = data[0] if spec.tier == "channel" else None
-    return Command(spec.name, sub, spec.tier, spec.mutating, data, frame, channel)
+    channel = data[0] if spec.channel_arg and data else None
+    return Command(spec.name, sub, spec.mutating, data, frame, channel)
+
+
+def _encode(sub: int, data: bytes = b"") -> Command:
+    _check_data(sub, bytes(data))
+    return _build(sub, data)
+
+
+def raw(sub: int, data: bytes = b"") -> Command:
+    """Any sub-command with any data, no layout check."""
+    return _build(sub, data)
 
 
 def run_uart() -> Command:
@@ -162,16 +201,26 @@ def exit_uart() -> Command:
     return _encode(0x03)
 
 
+def into_net() -> Command:
+    return _encode(0x04)
+
+
 def read_sys() -> Command:
     return _encode(0x07)
 
 
 def _channel_int(channel: int) -> int:
     if isinstance(channel, bool) or not isinstance(channel, int):
-        raise ForbiddenCommand("channel must be an int, got %r" % (channel,))
+        raise InvalidCommand("channel must be an int, got %r" % (channel,))
     if not 0 <= channel < NUM_CHANNELS:
-        raise ForbiddenCommand("channel index %d is outside 0..%d" % (channel, NUM_CHANNELS - 1))
+        raise InvalidCommand("channel index %d is outside 0..%d" % (channel, NUM_CHANNELS - 1))
     return channel
+
+
+def _mode(mode: str) -> int:
+    if mode not in MODES:
+        raise InvalidCommand("mode must be one of %s, got %r" % (sorted(MODES), mode))
+    return MODES[mode]
 
 
 def set_one_ch_reboot(channel: int) -> Command:
@@ -179,38 +228,48 @@ def set_one_ch_reboot(channel: int) -> Command:
 
 
 def set_one_ch_mode(channel: int, mode: str) -> Command:
-    if mode not in MODES:
-        raise ForbiddenCommand("mode must be one of %s, got %r" % (sorted(MODES), mode))
-    return _encode(0x0E, bytes([_channel_int(channel), MODES[mode]]))
+    return _encode(0x0E, bytes([_channel_int(channel), _mode(mode)]))
+
+
+def set_all_ch_mode(mode: str) -> Command:
+    return _encode(0x0F, bytes([_mode(mode)]) + bytes(NUM_CHANNELS))
+
+
+def set_all_ch_reboot() -> Command:
+    return _encode(0x11, bytes(NUM_CHANNELS))
+
+
+def set_boot_mode(mode: str) -> Command:
+    if mode not in BOOT_MODES:
+        raise InvalidCommand("boot mode must be one of %s, got %r" % (sorted(BOOT_MODES), mode))
+    return _encode(0x09, bytes([BOOT_MODES[mode]]))
+
+
+def set_fan(speed: int) -> Command:
+    if isinstance(speed, bool) or speed not in FAN_SPEEDS:
+        raise InvalidCommand("fan speed must be one of %s, got %r" % (list(FAN_SPEEDS), speed))
+    return _encode(0x0B, bytes([speed]))
 
 
 def check_transmittable(cmd: Command) -> bytes:
-    """Re-verify a command right before it is written. Returns the frame.
-
-    This is the real guard: Python has no private constructors, so a
-    ``Command`` could be forged. The frame bytes themselves are re-parsed and
-    must be an allow-listed, well-formed, CRC-valid request whose fields agree
-    with the object.
-    """
+    """Re-check a command right before it is written. Returns the frame."""
     if not isinstance(cmd, Command):
-        raise ForbiddenCommand("only codec.Command objects can be transmitted")
+        raise InvalidCommand("only codec.Command objects can be transmitted")
     frame = cmd.frame
     if not isinstance(frame, bytes) or len(frame) < 8 or frame[:2] != SOF:
-        raise ForbiddenCommand("malformed frame")
+        raise InvalidCommand("malformed frame")
     (length,) = struct.unpack(">H", frame[2:4])
     if len(frame) != length + 7:
-        raise ForbiddenCommand("frame length field does not match frame size")
+        raise InvalidCommand("frame length field does not match frame size")
     if frame[4] != PARENT_SYSTEM:
-        raise ForbiddenCommand("parent 0x%02X is not transmittable" % frame[4])
-    body = frame[5:-2]
-    sub, data = body[0], body[1:]
-    _check_data(sub, data)  # raises for anything outside the table
+        raise InvalidCommand("parent 0x%02X is not a request" % frame[4])
     if crc16_ccitt_false(frame[:-2]) != struct.unpack("<H", frame[-2:])[0]:
-        raise ForbiddenCommand("frame CRC is wrong")
-    if (sub, data) != (cmd.sub, cmd.data):
-        raise ForbiddenCommand("frame bytes disagree with the command fields")
-    if _encode(sub, data) != cmd:
-        raise ForbiddenCommand("command object was not produced by the codec")
+        raise InvalidCommand("frame CRC is wrong")
+    body = frame[5:-2]
+    if (body[0], body[1:]) != (cmd.sub, cmd.data):
+        raise InvalidCommand("frame bytes disagree with the command fields")
+    if _build(cmd.sub, cmd.data) != cmd:
+        raise InvalidCommand("command object was not produced by the codec")
     return frame
 
 
@@ -485,13 +544,9 @@ def decode(frame: Frame) -> Dict[str, object]:
             return decode_set_one_ch_mode(body)
         if sub == 0x10:
             return decode_set_one_ch_reboot(body)
-        if sub in (0x02, 0x03):
-            out = {"type": "RunUART_reply" if sub == 0x02 else "ExitUART_reply"}
-            out.update(_response(body))
-            out["extra_hex"] = body[2:].hex()
-            return out
-        out = {"type": "unexpected_system_reply", "sub": sub, "hex": body.hex()}
+        out = {"type": "%s_reply" % _spec(sub).name, "sub": sub}
         out.update(_response(body))
+        out["extra_hex"] = body[2:].hex()
         return out
     if parent == PARENT_HARDWARE:
         if sub == SUB_DEVICE_DATA:

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Entry point: ``/usr/bin/python3 -B scripts/p30-chassis/p30ctl.py MODE ...``.
+"""Entry point: ``python3 p30ctl.py MODE ...``.
 
 See README.md. ``--help`` and ``--dry-run`` open nothing.
 """

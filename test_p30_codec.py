@@ -28,17 +28,13 @@ VECTORS = [
     (lambda: codec.set_one_ch_mode(0, "otg"), "DC AC 00 03 01 0E 00 02 2D 22"),
     (lambda: codec.set_one_ch_mode(0, "usb"), "DC AC 00 03 01 0E 00 01 4E 12"),
     (lambda: codec.set_one_ch_mode(0, "off"), "DC AC 00 03 01 0E 00 00 6F 02"),
+    (lambda: codec.set_fan(1), "DC AC 00 02 01 0B 01 83 1E"),
 ]
-# Fan low (SetFANMode 0x0B) is a spec vector but a forbidden command: only
-# its CRC is checked, it never goes through the encoder.
 FAN_LOW = "DC AC 00 02 01 0B 01 83 1E"
-
-ALLOWED_SUBS = {0x02, 0x03, 0x07, 0x0E, 0x10}
-NAMED_FORBIDDEN = [0x00, 0x01, 0x04, 0x06, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0F, 0x11, 0x12, 0x64]
 
 
 def _forge(parent, sub, data=b""):
-    """Build a frame by hand, outside the package, to prove it is refused."""
+    """Build a frame by hand, outside the package."""
     body = bytes([sub]) + data
     head = codec.SOF + struct.pack(">H", len(body)) + bytes([parent]) + body
     return head + struct.pack("<H", p30sim.sim_crc(head))
@@ -49,13 +45,6 @@ class CrcTest(unittest.TestCase):
         self.assertEqual(codec.crc16_ccitt_false(b"123456789"), 0x29B1)
         self.assertEqual(p30sim.sim_crc(b"123456789"), 0x29B1)
 
-    def test_fan_low_vector_crc_only(self):
-        frame = bytes.fromhex(FAN_LOW)
-        crc = codec.crc16_ccitt_false(frame[:-2])
-        self.assertEqual(frame[-2:], struct.pack("<H", crc))
-        with self.assertRaises(codec.ForbiddenCommand):
-            codec._encode(0x0B, b"\x01")
-
 
 class EncodeTest(unittest.TestCase):
     def test_spec_vectors(self):
@@ -64,85 +53,120 @@ class EncodeTest(unittest.TestCase):
             self.assertEqual(cmd.frame, bytes.fromhex(hexstr), cmd.name)
             self.assertEqual(codec.check_transmittable(cmd), cmd.frame)
 
-    def test_tiers(self):
-        self.assertEqual(codec.run_uart().tier, "read")
+    def test_flags(self):
+        self.assertFalse(codec.run_uart().mutating)
         self.assertFalse(codec.read_sys().mutating)
+        self.assertFalse(codec.into_net().mutating)
         reboot = codec.set_one_ch_reboot(19)
-        self.assertEqual((reboot.tier, reboot.mutating, reboot.channel), ("channel", True, 19))
+        self.assertEqual((reboot.mutating, reboot.channel), (True, 19))
+        self.assertEqual(codec.set_one_ch_mode(3, "otg").channel, 3)
+        self.assertIsNone(codec.set_all_ch_reboot().channel)
 
-    def test_every_other_sub_is_unencodable(self):
+    def test_box_commands(self):
+        cases = [
+            (codec.into_net(), 0x04, b""),
+            (codec.set_all_ch_mode("otg"), 0x0F, b"\x02" + bytes(20)),
+            (codec.set_all_ch_mode("off"), 0x0F, b"\x00" + bytes(20)),
+            (codec.set_all_ch_reboot(), 0x11, bytes(20)),
+            (codec.set_boot_mode("usb"), 0x09, b"\x01"),
+            (codec.set_boot_mode("otg"), 0x09, b"\x02"),
+            (codec.set_fan(3), 0x0B, b"\x03"),
+        ]
+        for cmd, sub, data in cases:
+            self.assertEqual((cmd.sub, cmd.data), (sub, data), cmd.name)
+            self.assertEqual(cmd.frame, _forge(0x01, sub, data), cmd.name)
+            self.assertEqual(codec.check_transmittable(cmd), cmd.frame)
+
+    def test_every_known_sub_has_a_name(self):
+        for sub in (0x00, 0x01, 0x02, 0x03, 0x04, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C,
+                    0x0D, 0x0E, 0x0F, 0x10, 0x11, 0x12, 0x64):
+            self.assertIn(sub, codec.SPECS)
+            self.assertEqual(codec.SUB_BY_NAME[codec.SPECS[sub].name.lower()], sub)
+
+    def test_raw_sends_anything(self):
         for sub in range(256):
-            if sub in ALLOWED_SUBS:
-                continue
-            for data in (b"", b"\x00", b"\x00\x00", bytes(21)):
-                with self.assertRaises(codec.ForbiddenCommand, msg="sub 0x%02X" % sub):
-                    codec._encode(sub, data)
-        for sub in NAMED_FORBIDDEN:
-            self.assertNotIn(sub, codec._ENCODABLE)
+            for data in (b"", b"\x00", bytes(21)):
+                cmd = codec.raw(sub, data)
+                self.assertEqual(cmd.frame, _forge(0x01, sub, data))
+                self.assertEqual(codec.check_transmittable(cmd), cmd.frame)
+        self.assertEqual(codec.raw(0x0A, b"\x01").name, "SetDCDC")
+        self.assertEqual(codec.raw(0x13).name, "Sub0x13")
+        self.assertTrue(codec.raw(0x13).mutating)
+        self.assertFalse(codec.raw(0x0C).mutating)  # GetNetMsg
+        for bad in (-1, 256, True, "1", None):
+            with self.assertRaises(codec.InvalidCommand, msg=repr(bad)):
+                codec.raw(bad)
+        with self.assertRaises(codec.InvalidCommand):
+            codec.raw(0x0A, bytes(codec.MAX_BODY))
 
-    def test_firmware_chunk_and_wrong_lengths_refused(self):
-        with self.assertRaises(codec.ForbiddenCommand):
-            codec._encode(0x01, bytes(64))  # firmware update chunk
-        with self.assertRaises(codec.ForbiddenCommand):
+    def test_unknown_layouts_need_raw(self):
+        for sub in (0x00, 0x01, 0x06, 0x08, 0x0A, 0x0C, 0x0D, 0x12, 0x64, 0x13):
+            with self.assertRaises(codec.InvalidCommand, msg="sub 0x%02X" % sub):
+                codec._encode(sub, b"")
+
+    def test_wrong_lengths_refused(self):
+        with self.assertRaises(codec.InvalidCommand):
             codec._encode(0x02, b"\x00")  # RunUART takes no data
-        with self.assertRaises(codec.ForbiddenCommand):
+        with self.assertRaises(codec.InvalidCommand):
             codec._encode(0x10, b"\x00\x00")
+        with self.assertRaises(codec.InvalidCommand):
+            codec._encode(0x11, bytes(19))
 
-    def test_channel_bounds(self):
+    def test_bounds(self):
         for bad in (-1, 20, 255, True, "3", 3.0, None):
-            with self.assertRaises(codec.ForbiddenCommand, msg=repr(bad)):
+            with self.assertRaises(codec.InvalidCommand, msg=repr(bad)):
                 codec.set_one_ch_reboot(bad)
-            with self.assertRaises(codec.ForbiddenCommand, msg=repr(bad)):
+            with self.assertRaises(codec.InvalidCommand, msg=repr(bad)):
                 codec.set_one_ch_mode(bad, "usb")
         for bad_mode in ("fan", 1, "OTG", None, "boot"):
-            with self.assertRaises(codec.ForbiddenCommand):
+            with self.assertRaises(codec.InvalidCommand):
                 codec.set_one_ch_mode(0, bad_mode)
-        with self.assertRaises(codec.ForbiddenCommand):
+            with self.assertRaises(codec.InvalidCommand):
+                codec.set_all_ch_mode(bad_mode)
+        with self.assertRaises(codec.InvalidCommand):
             codec._encode(0x0E, b"\x00\x03")  # mode 3 does not exist
-        with self.assertRaises(codec.ForbiddenCommand):
+        with self.assertRaises(codec.InvalidCommand):
             codec._encode(0x10, b"\x14")  # channel 20
+        for bad in (0, 4, True, "1"):
+            with self.assertRaises(codec.InvalidCommand, msg=repr(bad)):
+                codec.set_fan(bad)
+        for bad in ("off", "USB", 1):
+            with self.assertRaises(codec.InvalidCommand, msg=repr(bad)):
+                codec.set_boot_mode(bad)
 
-    def test_public_surface_has_no_generic_builder(self):
-        builders = {
-            name
-            for name, fn in inspect.getmembers(codec, inspect.isfunction)
-            if not name.startswith("_") and fn.__module__ == codec.__name__
-            and inspect.signature(fn).return_annotation in ("Command", codec.Command)
-        }
-        self.assertEqual(builders, {"run_uart", "exit_uart", "read_sys",
-                                    "set_one_ch_reboot", "set_one_ch_mode"})
-        public_port = {n for n, _ in inspect.getmembers(port.SerialPort, inspect.isfunction)
-                       if not n.startswith("_")}
-        self.assertEqual(public_port, {"open", "close", "read", "send_command"})
+    def test_port_interfaces_match(self):
+        def public(cls):
+            return {n for n, _ in inspect.getmembers(cls, inspect.isfunction) if not n.startswith("_")}
+        self.assertEqual(public(port.SerialPort), {"open", "close", "read", "send_command"})
+        self.assertEqual(public(port.TcpPort), public(port.SerialPort))
 
 
 class TransmitGuardTest(unittest.TestCase):
     def test_rejects_non_command(self):
         for obj in (b"\xdc\xac\x00\x01\x01\x06", bytes.fromhex(FAN_LOW), "x", None):
-            with self.assertRaises(codec.ForbiddenCommand):
+            with self.assertRaises(codec.InvalidCommand):
                 codec.check_transmittable(obj)
 
-    def test_rejects_forged_commands(self):
+    def test_rejects_broken_commands(self):
         base = codec.read_sys()
-        forged = [
-            codec.Command("ReadSys", 0x07, "read", False, b"", _forge(0x01, 0x06)),  # controller reboot
-            codec.Command("ReadSys", 0x07, "read", False, b"", _forge(0x01, 0x00)),  # RunBoot
-            codec.Command("ReadSys", 0x07, "read", False, b"", _forge(0x01, 0x64, b"\x01")),
-            codec.Command("ReadSys", 0x07, "read", False, b"", _forge(0x00, 0x07)),  # wrong parent
-            codec.Command("ReadSys", 0x07, "read", False, b"", base.frame[:-1] + b"\x00"),  # bad CRC
-            codec.Command("RunUART", 0x02, "read", False, b"", base.frame),  # fields disagree
-            codec.Command("ReadSys", 0x07, "channel", True, b"", base.frame),  # tier forged
-            codec.Command("SetOneCHReboot", 0x10, "channel", True, b"\x05",
+        broken = [
+            codec.Command("ReadSys", 0x07, False, b"", _forge(0x01, 0x06)),  # frame is another sub
+            codec.Command("ReadSys", 0x07, False, b"", _forge(0x00, 0x07)),  # wrong parent
+            codec.Command("ReadSys", 0x07, False, b"", base.frame[:-1] + b"\x00"),  # bad CRC
+            codec.Command("ReadSys", 0x07, False, b"", base.frame[:-1]),  # truncated
+            codec.Command("RunUART", 0x02, False, b"", base.frame),  # fields disagree
+            codec.Command("ReadSys", 0x07, True, b"", base.frame),  # flag forged
+            codec.Command("SetOneCHReboot", 0x10, True, b"\x05",
                           codec.set_one_ch_reboot(4).frame, 5),
         ]
-        for cmd in forged:
-            with self.assertRaises(codec.ForbiddenCommand, msg=cmd.frame.hex()):
+        for cmd in broken:
+            with self.assertRaises(codec.InvalidCommand, msg=cmd.frame.hex()):
                 codec.check_transmittable(cmd)
 
     def test_port_refuses_raw_bytes_before_touching_fd(self):
         events = []
         sp = port.SerialPort("/nonexistent/never-opened", events.append)
-        with self.assertRaises(codec.ForbiddenCommand):
+        with self.assertRaises(codec.InvalidCommand):
             sp.send_command(bytes.fromhex(FAN_LOW))
         self.assertIsNone(sp.fd)
 
@@ -275,8 +299,9 @@ class DecodeTest(unittest.TestCase):
 
     def test_dispatch_on_parent_and_sub(self):
         self.assertEqual(self.decode(0x00, bytes([0x09, 1, 2]))["type"], "ModeSwitch")
-        self.assertEqual(self.decode(0x01, bytes([0x09, 0]))["type"], "unexpected_system_reply")
-        self.assertEqual(self.decode(0x01, bytes([0x08, 0]))["type"], "unexpected_system_reply")
+        self.assertEqual(self.decode(0x01, bytes([0x09, 0]))["type"], "SetCHMode_reply")
+        self.assertEqual(self.decode(0x01, bytes([0x08, 0]))["type"], "GetCHMode_reply")
+        self.assertEqual(self.decode(0x01, bytes([0x13, 0, 7]))["extra_hex"], "07")
         fw = self.parse(p30sim.sim_frame(0x00, bytes([0x05, 1])))
         self.assertEqual(codec.decode(fw)["type"], "firmware_mode_message")
         self.assertTrue(codec.is_hard_stop(fw))

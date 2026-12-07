@@ -1,6 +1,6 @@
 # p30 controller protocol
 
-worked out from the windows app without running it. nothing here is confirmed on a real box yet, see open questions at the bottom
+worked out from the windows app. your box may run another firmware and behave differently, see open questions at the bottom
 
 ## connection
 
@@ -57,18 +57,26 @@ slot modes: 0 off, 1 usb, 2 otg
 | 0x03 | ExitUART | | close it |
 | 0x04 | IntoNET | | open tcp session |
 | 0x07 | ReadSys | | box info, layout below |
-| 0x09 | SetCHMode | [1 or 2] | mode at power on |
+| 0x09 | SetCHMode | [1 or 2] | mode at power on, probably 1 usb, 2 otg |
 | 0x0B | SetFANMode | [1, 2 or 3] | fan speed |
 | 0x0E | SetOneCHMode | [slot][mode] | result: 0 changed, 2 already in that mode, 3 no board, 4 busy, 100 suspended, 101 button held |
 | 0x0F | SetAllCHMode | [mode] + 20 × `00` | |
 | 0x10 | SetOneCHReboot | [slot] | result: 0 rebooted, 100 cancelled, 101 button held. the app won't send it to an empty or off slot |
 | 0x11 | SetAllCHReboot | 20 × `00` | |
 
-don't send these unless you know what you're doing. they touch the bootloader, the controller firmware or power, or nobody knows what they do yet:
+these exist but their data layout isn't known. `p30ctl.py send` can send them with whatever data you give it:
 
-`0x00` RunBoot, `0x01` firmware update, `0x06` controller reboot, `0x08` GetCHMode, `0x0A` SetDCDC, `0x0C` GetNetMsg, `0x64` SetOpenVbus
-
-`0x0D` SetNetMsg and `0x12` SetDevName change saved settings
+| sub | name | notes |
+|---|---|---|
+| 0x00 | RunBoot | puts the controller in its bootloader |
+| 0x01 | FirmwareUpdate | firmware chunks |
+| 0x06 | Reboot | reboots the controller |
+| 0x08 | GetCHMode | |
+| 0x0A | SetDCDC | power rail |
+| 0x0C | GetNetMsg | |
+| 0x0D | SetNetMsg | saved network settings, serial only |
+| 0x12 | SetDevName | saved name, serial only |
+| 0x64 | SetOpenVbus | |
 
 ## test vectors
 
